@@ -1,0 +1,1023 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ * BVD N3WS RIDDIM V5.0 — Full Upgrade
+ */
+
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import * as Tone from 'tone';
+import { motion, AnimatePresence } from 'motion/react';
+import {
+  Play, Square, Volume2, Activity, RotateCcw, Music, Grid3X3,
+  Cpu, Layers, Download, Library as LibraryIcon, Search, Plus,
+  Volume1, Trash2, Mic, MicOff, Zap, ChevronLeft, ChevronRight,
+  Bot
+} from 'lucide-react';
+import { DRUM_SAMPLES, LOOPS, SAMPLE_LIBRARY, CategoryType, SampleInfo, AI_PRESET_PATTERNS } from './constants';
+// patternManager reserved for future pattern save/load
+
+// ─── Types ───────────────────────────────────────────────────────────────────
+type SequencerState = boolean[][];
+type ActiveTab = 'sequencer' | 'pads' | 'loops' | 'library';
+type LcdTab = 'PROJECT' | 'MIXER' | 'SYNC' | 'EFFECTS' | 'EDIT' | 'AI';
+type ArpDirection = 'up' | 'down' | 'random' | 'off';
+type ArpRate = '4n' | '8n' | '16n';
+
+interface SampleLayer { name: string; url: string; }
+interface TrackConfig {
+  id: string; name: string; layers: SampleLayer[]; color: string;
+  muted: boolean; soloed: boolean;
+}
+interface PadSetting {
+  start: number; end: number; detune: number;
+  arpEnabled: boolean; arpRate: ArpRate; arpDir: ArpDirection; arpOctave: number;
+  pitchSeq: number[]; pitchSeqEnabled: boolean;
+  volume: number; pan: number;
+}
+
+const DEFAULT_PAD_SETTING: PadSetting = {
+  start: 0, end: 100, detune: 0,
+  arpEnabled: false, arpRate: '8n', arpDir: 'up', arpOctave: 1,
+  pitchSeq: [0, 0, 0, 0, 0, 0, 0, 0], pitchSeqEnabled: false,
+  volume: 0, pan: 0,
+};
+
+const TRACK_COLORS = [
+  'bg-red-600','bg-rose-500','bg-orange-600','bg-amber-500',
+  'bg-yellow-500','bg-lime-500','bg-green-500','bg-emerald-500',
+  'bg-teal-500','bg-cyan-500','bg-sky-500','bg-blue-500',
+  'bg-indigo-500','bg-violet-500','bg-purple-500','bg-fuchsia-500'
+];
+
+// ─── Utility ─────────────────────────────────────────────────────────────────
+const audioBufferToWav = (buffer: AudioBuffer): Blob => {
+  const numCh = buffer.numberOfChannels;
+  const len = buffer.length * numCh * 2 + 44;
+  const arr = new ArrayBuffer(len);
+  const view = new DataView(arr);
+  let pos = 0;
+  const w16 = (d: number) => { view.setUint16(pos, d, true); pos += 2; };
+  const w32 = (d: number) => { view.setUint32(pos, d, true); pos += 4; };
+  w32(0x46464952); w32(len - 8); w32(0x45564157);
+  w32(0x20746d66); w32(16); w16(1); w16(numCh);
+  w32(buffer.sampleRate); w32(buffer.sampleRate * numCh * 2); w16(numCh * 2); w16(16);
+  w32(0x61746164); w32(len - pos - 4);
+  const chs = Array.from({ length: numCh }, (_, c) => buffer.getChannelData(c));
+  for (let i = 0; i < buffer.length; i++) {
+    for (let c = 0; c < numCh; c++) {
+      const s = Math.max(-1, Math.min(1, chs[c][i]));
+      view.setInt16(pos, s < 0 ? s * 0x8000 : s * 0x7fff, true); pos += 2;
+    }
+  }
+  return new Blob([arr], { type: 'audio/wav' });
+};
+
+const NOTE_OFFSETS = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const semitoneToNote = (base: string, semis: number): string => {
+  const baseNote = base.slice(0, -1);
+  const baseOct = parseInt(base.slice(-1));
+  const idx = NOTE_OFFSETS.indexOf(baseNote);
+  const newIdx = ((idx + semis) % 12 + 12) % 12;
+  const octShift = Math.floor((idx + semis) / 12);
+  return `${NOTE_OFFSETS[newIdx]}${baseOct + octShift}`;
+};
+
+// ─── Main Component ───────────────────────────────────────────────────────────
+export default function App() {
+  // ── Core State ──
+  const [isPlaying, setIsPlaying] = useState(false);
+  // isRecording reserved for future MIDI record mode
+  const [isBouncing, setIsBouncing] = useState(false);
+  const [bounceSeconds, setBounceSeconds] = useState(0);
+  const [bpm, setBpm] = useState(120);
+  const [swing, setSwing] = useState(0);
+  const [volume, setVolume] = useState(-10);
+  const [currentStep, setCurrentStep] = useState(-1);
+  const [isLoaded, setIsLoaded] = useState(true);   // don't block render
+  const [isBooting, setIsBooting] = useState(true);
+  const [loadProgress, setLoadProgress] = useState(0);
+  const [activeTab, setActiveTab] = useState<ActiveTab>('pads');
+  const [lcdSubTab, setLcdSubTab] = useState<LcdTab>('PROJECT');
+  const [showSequencer, setShowSequencer] = useState(false);
+  const [selectedPadIndex, setSelectedPadIndex] = useState(0);
+  const [activePadIndices, setActivePadIndices] = useState<Set<number>>(new Set());
+  const [mixerBank, setMixerBank] = useState(0);
+  const [dragoverPadIndex, setDragoverPadIndex] = useState<number | null>(null);
+  const [activeLoopIds, setActiveLoopIds] = useState<Set<string>>(new Set());
+  const [userLoops, setUserLoops] = useState<{ id: string; name: string; author: string; url: string; bpm: number; genre: string }[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState<CategoryType | 'All'>('All');
+  const [lastAssignedTrack, setLastAssignedTrack] = useState<number | null>(null);
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [isChopping, setIsChopping] = useState(false);
+  const [chopSegments, setChopSegments] = useState(8);
+  const [midiSync, setMidiSync] = useState(true);
+  const [activeMidiPort, setActiveMidiPort] = useState('No Device');
+  const [midiInputs, setMidiInputs] = useState<string[]>([]);
+  const [tapTimes, setTapTimes] = useState<number[]>([]);
+  const [soloActive, setSoloActive] = useState(false);
+  const [aiPrompt, setAiPrompt] = useState('');
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiMessage, setAiMessage] = useState('');
+  const [analyserData, setAnalyserData] = useState<number[]>(new Array(32).fill(0));
+  const [seqPage, setSeqPage] = useState(0); // 0=tracks 1-8, 1=tracks 9-16
+
+  // ── Per-pad settings (unified) ──
+  const [padSettings, setPadSettings] = useState<Record<string, PadSetting>>(() => {
+    const s: Record<string, PadSetting> = {};
+    for (let i = 0; i < 16; i++) s[`pad_${i + 1}`] = { ...DEFAULT_PAD_SETTING };
+    return s;
+  });
+
+  // ── Effects ──
+  const [effectsEnabled, setEffectsEnabled] = useState({ filter: false, delay: false, reverb: false, comp: false, sat: false });
+  const [effectsValues, setEffectsValues] = useState({
+    filterCutoff: 10000, filterRes: 1,
+    delayFeedback: 0.3, delayWet: 0.35,
+    reverbDecay: 1.5, reverbWet: 0.3,
+    compThreshold: -20, compRatio: 4,
+    satDrive: 0.3,
+  });
+
+  // ── Tracks ──
+  const [tracks, setTracks] = useState<TrackConfig[]>(() =>
+    Array.from({ length: 16 }, (_, i) => ({
+      id: `pad_${i + 1}`, name: `PAD ${i + 1}`,
+      layers: [], color: TRACK_COLORS[i], muted: false, soloed: false,
+    }))
+  );
+
+  // ── Patterns ──
+  const [patterns, setPatterns] = useState<SequencerState[]>(() =>
+    Array(4).fill(null).map(() => Array(16).fill(null).map(() => Array(16).fill(false)))
+  );
+  const [activePatternIndex, setActivePatternIndex] = useState(0);
+  const [isPatternChaining, setIsPatternChaining] = useState(false);
+  const sequence = patterns[activePatternIndex];
+
+  // ── Refs for audio (avoid stale closures in scheduler) ──
+  const patternsRef = useRef(patterns);
+  const activePatternIndexRef = useRef(activePatternIndex);
+  const isPatternChainingRef = useRef(isPatternChaining);
+  const tracksRef = useRef(tracks);
+  const padSettingsRef = useRef(padSettings);
+  const pitchStepRef = useRef<Record<string, number>>({});
+
+  const filterNodeRef = useRef<Tone.Filter | null>(null);
+  const delayNodeRef = useRef<Tone.FeedbackDelay | null>(null);
+  const reverbNodeRef = useRef<Tone.Reverb | null>(null);
+  const compNodeRef = useRef<Tone.Compressor | null>(null);
+  const satNodeRef = useRef<Tone.Distortion | null>(null);
+  const analyserRef = useRef<Tone.Analyser | null>(null);
+  const samplersRef = useRef<Record<string, Tone.Sampler[]>>({});
+  const playersRef = useRef<Record<string, Tone.Player>>({});
+  const sequencerEventId = useRef<number | null>(null);
+  const stepCounterRef = useRef(0);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const bounceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const arpEventIds = useRef<Record<string, number>>({});
+
+  useEffect(() => { patternsRef.current = patterns; }, [patterns]);
+  useEffect(() => { activePatternIndexRef.current = activePatternIndex; }, [activePatternIndex]);
+  useEffect(() => { isPatternChainingRef.current = isPatternChaining; }, [isPatternChaining]);
+  useEffect(() => { tracksRef.current = tracks; }, [tracks]);
+  useEffect(() => { padSettingsRef.current = padSettings; }, [padSettings]);
+
+  // Boot splash — runs once on mount, independent of audio loading
+  useEffect(() => {
+    let p = 0;
+    const iv = setInterval(() => {
+      p += 12 + Math.random() * 18;
+      setLoadProgress(Math.min(100, p));
+      if (p >= 100) {
+        clearInterval(iv);
+        setTimeout(() => setIsBooting(false), 500);
+      }
+    }, 150);
+    return () => clearInterval(iv);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Analyser loop ──
+  useEffect(() => {
+    let raf: number;
+    const tick = () => {
+      if (analyserRef.current) {
+        const data = analyserRef.current.getValue() as Float32Array;
+        const bars: number[] = [];
+        const step = Math.floor(data.length / 32);
+        for (let i = 0; i < 32; i++) {
+          let max = -Infinity;
+          for (let j = 0; j < step; j++) max = Math.max(max, data[i * step + j] ?? -100);
+          bars.push(Math.max(0, (max + 100) / 100));
+        }
+        setAnalyserData(bars);
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  // ── Audio Init ──
+  useEffect(() => {
+    const filter = new Tone.Filter({ frequency: 20000, Q: 1, type: 'lowpass' });
+    const delay = new Tone.FeedbackDelay({ delayTime: '4n', feedback: 0.3, wet: 0 });
+    const reverb = new Tone.Reverb({ decay: 1.5, wet: 0 });
+    const comp = new Tone.Compressor({ threshold: -20, ratio: 4 });
+    const sat = new Tone.Distortion({ distortion: 0 });
+    const analyser = new Tone.Analyser('fft', 64);
+
+    filter.connect(delay);
+    delay.connect(reverb);
+    reverb.connect(comp);
+    comp.connect(sat);
+    sat.toDestination();
+    sat.connect(analyser);
+
+    filterNodeRef.current = filter;
+    delayNodeRef.current = delay;
+    reverbNodeRef.current = reverb;
+    compNodeRef.current = comp;
+    satNodeRef.current = sat;
+    analyserRef.current = analyser;
+
+    // isLoaded is already true — just fire audio-ready state silently
+    Tone.loaded().catch(() => {});
+
+    Tone.getTransport().on('start', () => { stepCounterRef.current = 0; });
+
+    return () => {
+      Tone.getTransport().off('start', () => {});
+      (Object.values(samplersRef.current) as Tone.Sampler[][]).flat().forEach(s => s.dispose());
+      (Object.values(playersRef.current) as Tone.Player[]).forEach(p => p.dispose());
+      filter.dispose(); delay.dispose(); reverb.dispose();
+      comp.dispose(); sat.dispose(); analyser.dispose();
+      if (sequencerEventId.current !== null) Tone.getTransport().clear(sequencerEventId.current);
+    };
+  }, []);
+
+  // ── Effects sync ──
+  useEffect(() => {
+    if (!filterNodeRef.current) return;
+    filterNodeRef.current.frequency.value = effectsEnabled.filter ? effectsValues.filterCutoff : 20000;
+    filterNodeRef.current.Q.value = effectsValues.filterRes;
+  }, [effectsEnabled.filter, effectsValues.filterCutoff, effectsValues.filterRes]);
+
+  useEffect(() => {
+    if (!delayNodeRef.current) return;
+    delayNodeRef.current.feedback.value = effectsValues.delayFeedback;
+    delayNodeRef.current.wet.value = effectsEnabled.delay ? effectsValues.delayWet : 0;
+  }, [effectsEnabled.delay, effectsValues.delayFeedback, effectsValues.delayWet]);
+
+  useEffect(() => {
+    if (!reverbNodeRef.current) return;
+    reverbNodeRef.current.wet.value = effectsEnabled.reverb ? effectsValues.reverbWet : 0;
+    try { reverbNodeRef.current.decay = effectsValues.reverbDecay; } catch {}
+  }, [effectsEnabled.reverb, effectsValues.reverbWet, effectsValues.reverbDecay]);
+
+  useEffect(() => {
+    if (!compNodeRef.current) return;
+    if (effectsEnabled.comp) {
+      compNodeRef.current.threshold.value = effectsValues.compThreshold;
+      compNodeRef.current.ratio.value = effectsValues.compRatio;
+    }
+  }, [effectsEnabled.comp, effectsValues.compThreshold, effectsValues.compRatio]);
+
+  useEffect(() => {
+    if (!satNodeRef.current) return;
+    satNodeRef.current.distortion = effectsEnabled.sat ? effectsValues.satDrive : 0;
+  }, [effectsEnabled.sat, effectsValues.satDrive]);
+
+  useEffect(() => { Tone.getTransport().bpm.value = bpm; }, [bpm]);
+  useEffect(() => { Tone.getTransport().swing = swing / 100; Tone.getTransport().swingSubdivision = '16n'; }, [swing]);
+  useEffect(() => { Tone.getDestination().volume.value = volume; }, [volume]);
+
+  // ── Sequencer ──
+  useEffect(() => {
+    if (sequencerEventId.current !== null) Tone.getTransport().clear(sequencerEventId.current);
+
+    sequencerEventId.current = Tone.getTransport().scheduleRepeat((time) => {
+      const step = stepCounterRef.current % 16;
+
+      if (step === 0 && stepCounterRef.current > 0 && isPatternChainingRef.current) {
+        const next = (activePatternIndexRef.current + 1) % 4;
+        Tone.getDraw().schedule(() => setActivePatternIndex(next), time);
+        activePatternIndexRef.current = next;
+      }
+
+      const pat = patternsRef.current[activePatternIndexRef.current] ?? [];
+      Tone.getDraw().schedule(() => setCurrentStep(step), time);
+
+      pat.forEach((trackRow, i) => {
+        if (!trackRow?.[step]) return;
+        const track = tracksRef.current[i];
+        if (!track) return;
+        if (track.muted) return;
+
+        const padKey = track.id;
+        const settings = padSettingsRef.current[padKey] ?? DEFAULT_PAD_SETTING;
+        if (settings.arpEnabled) return; // arp handles its own scheduling
+
+        const pitchSeqIdx = pitchStepRef.current[padKey] ?? 0;
+        const pitchOffset = settings.pitchSeqEnabled ? (settings.pitchSeq[pitchSeqIdx % 8] ?? 0) : settings.detune;
+        if (settings.pitchSeqEnabled) {
+          pitchStepRef.current[padKey] = (pitchSeqIdx + 1) % 8;
+        }
+
+        samplersRef.current[padKey]?.forEach(sampler => {
+          sampler.volume.value = settings.volume;
+          if (sampler.detune) sampler.detune.value = pitchOffset * 100;
+          const note = semitoneToNote('C3', pitchOffset);
+          sampler.triggerAttackRelease(note, '8n', time);
+        });
+
+        Tone.getDraw().schedule(() => {
+          setActivePadIndices(prev => new Set(prev).add(i));
+          setTimeout(() => setActivePadIndices(prev => { const n = new Set(prev); n.delete(i); return n; }), 120);
+        }, time);
+      });
+
+      stepCounterRef.current++;
+    }, '16n');
+
+    return () => {
+      if (sequencerEventId.current !== null) Tone.getTransport().clear(sequencerEventId.current);
+    };
+  }, []);
+
+  // ── Arp scheduling ──
+  useEffect(() => {
+    // Clear all existing arp events
+    (Object.values(arpEventIds.current) as number[]).forEach(id => Tone.getTransport().clear(id));
+    arpEventIds.current = {};
+
+    // Set up arp for each pad that has it enabled
+    (Object.entries(padSettings) as [string, PadSetting][]).forEach(([padKey, settings]) => {
+      if (!settings.arpEnabled) return;
+
+      // Build note sequence: root + up to arpOctave octaves above
+      const rootNotes = [0, 4, 7]; // root, major 3rd, 5th (triad)
+      const arpNotes: string[] = [];
+      for (let oct = 0; oct < settings.arpOctave; oct++) {
+        rootNotes.forEach(semi => {
+          arpNotes.push(semitoneToNote('C3', settings.detune + semi + oct * 12));
+        });
+      }
+      if (settings.arpDir === 'down') arpNotes.reverse();
+
+      const noteIndexRef = { current: 0 };
+
+      const eventId = Tone.getTransport().scheduleRepeat((time) => {
+        // Only play if transport is playing and pad is active in current step
+        const samplers = samplersRef.current[padKey];
+        if (!samplers?.length) return;
+
+        let noteIdx: number;
+        if (settings.arpDir === 'random') {
+          noteIdx = Math.floor(Math.random() * arpNotes.length);
+        } else {
+          noteIdx = noteIndexRef.current % arpNotes.length;
+          noteIndexRef.current++;
+        }
+        const note = arpNotes[noteIdx] ?? 'C3';
+
+        samplers.forEach(sampler => {
+          sampler.volume.value = settings.volume;
+          sampler.triggerAttackRelease(note, '16n', time);
+        });
+      }, settings.arpRate);
+
+      arpEventIds.current[padKey] = eventId;
+    });
+
+    return () => {
+      (Object.values(arpEventIds.current) as number[]).forEach(id => Tone.getTransport().clear(id));
+    };
+  }, [padSettings]);
+
+  // ── Track actions ──
+  const addTrackSample = useCallback((trackIndex: number, sample: SampleInfo, replace = true) => {
+    const track = tracks[trackIndex];
+    const id = track.id;
+    const sampler = new Tone.Sampler({
+      urls: { C3: sample.url },
+      onload: () => {
+        setTracks(prev => {
+          const copy = [...prev];
+          const layers = replace ? [{ name: sample.name.toUpperCase(), url: sample.url }]
+            : [...copy[trackIndex].layers, { name: sample.name.toUpperCase(), url: sample.url }];
+          copy[trackIndex] = { ...copy[trackIndex], name: sample.name.toUpperCase().substring(0, 12), layers };
+          return copy;
+        });
+        if (replace) samplersRef.current[id]?.forEach(s => s.dispose());
+        samplersRef.current[id] = replace ? [sampler] : [...(samplersRef.current[id] ?? []), sampler];
+        setLastAssignedTrack(trackIndex);
+        setTimeout(() => setLastAssignedTrack(null), 1500);
+      },
+      onerror: (e) => console.error('Sample load error:', e),
+    }).connect(filterNodeRef.current || Tone.getDestination());
+  }, [tracks]);
+
+  const handleLocalSampleUpload = useCallback((file: File, trackIndex: number) => {
+    const url = URL.createObjectURL(file);
+    addTrackSample(trackIndex, { id: `u_${Date.now()}`, name: file.name.replace(/\.[^/.]+$/, '').toUpperCase().substring(0, 14), url, category: 'Drums' }, true);
+  }, [addTrackSample]);
+
+  const handleLoopUpload = useCallback((file: File) => {
+    const url = URL.createObjectURL(file);
+    const id = `loop_${Date.now()}`;
+    const player = new Tone.Player({ url, loop: true, autostart: false }).toDestination();
+    playersRef.current[id] = player;
+    setUserLoops(prev => [...prev, { id, name: file.name.replace(/\.[^/.]+$/, '').toUpperCase().substring(0, 20), author: 'USER', url, bpm: 120, genre: 'USER' }]);
+  }, []);
+
+  const clearPad = useCallback((idx: number) => {
+    const id = tracks[idx].id;
+    samplersRef.current[id]?.forEach(s => s.dispose());
+    samplersRef.current[id] = [];
+    setTracks(prev => { const c = [...prev]; c[idx] = { ...c[idx], layers: [], name: `PAD ${idx + 1}` }; return c; });
+  }, [tracks]);
+
+  const playPad = useCallback((id: string, index?: number) => {
+    if (Tone.getContext().state !== 'running') Tone.start();
+    const settings = padSettingsRef.current[id] ?? DEFAULT_PAD_SETTING;
+    samplersRef.current[id]?.forEach(s => {
+      s.volume.value = settings.volume;
+      if (s.detune) s.detune.value = settings.detune * 100;
+      s.triggerAttackRelease('C3', '8n');
+    });
+    if (index !== undefined) {
+      setActivePadIndices(prev => new Set(prev).add(index));
+      setTimeout(() => setActivePadIndices(prev => { const n = new Set(prev); n.delete(index); return n; }), 120);
+    }
+  }, []);
+
+  const auditionSample = useCallback(async (url: string) => {
+    if (Tone.getContext().state !== 'running') await Tone.start();
+    const preview = new Tone.Sampler({ urls: { C3: url }, onload: () => { preview.triggerAttackRelease('C3', '8n'); setTimeout(() => preview.dispose(), 2000); } }).toDestination();
+  }, []);
+
+  const toggleLoop = useCallback((id: string) => {
+    if (Tone.getContext().state !== 'running') Tone.start();
+    const player = playersRef.current[id];
+    if (!player) return;
+    if (player.state === 'started') {
+      player.stop();
+      setActiveLoopIds(prev => { const n = new Set(prev); n.delete(id); return n; });
+    } else {
+      player.start();
+      setActiveLoopIds(prev => new Set(prev).add(id));
+    }
+  }, []);
+
+  const togglePlay = useCallback(async () => {
+    if (Tone.getContext().state !== 'running') await Tone.start();
+    if (isPlaying) { Tone.getTransport().stop(); setCurrentStep(-1); }
+    else Tone.getTransport().start();
+    setIsPlaying(p => !p);
+  }, [isPlaying]);
+
+  const toggleStep = (trackIndex: number, stepIndex: number) => {
+    setPatterns(prev => {
+      const copy = prev.map(p => p.map(r => [...r]));
+      copy[activePatternIndex][trackIndex][stepIndex] = !copy[activePatternIndex][trackIndex][stepIndex];
+      return copy;
+    });
+  };
+
+  const clearSequencer = () => {
+    setPatterns(prev => { const c = [...prev]; c[activePatternIndex] = Array(16).fill(null).map(() => Array(16).fill(false)); return c; });
+  };
+
+  // ── Mute / Solo ──
+  const toggleMute = (idx: number) => {
+    setTracks(prev => {
+      const c = [...prev]; c[idx] = { ...c[idx], muted: !c[idx].muted };
+      return c;
+    });
+  };
+
+  const toggleSolo = (idx: number) => {
+    setTracks(prev => {
+      const wasSoloed = prev[idx].soloed;
+      const anySolo = prev.some(t => t.soloed);
+      if (wasSoloed) {
+        return prev.map(t => ({ ...t, soloed: false, muted: false }));
+      }
+      if (!anySolo) setSoloActive(true);
+      return prev.map((t, i) => ({ ...t, soloed: i === idx, muted: i !== idx }));
+    });
+  };
+
+  // ── Tap Tempo ──
+  const handleTapTempo = () => {
+    const now = Date.now();
+    setTapTimes(prev => {
+      const recent = [...prev, now].filter(t => now - t < 4000).slice(-6);
+      if (recent.length >= 2) {
+        const intervals = recent.slice(1).map((t, i) => t - recent[i]);
+        const avg = intervals.reduce((a, b) => a + b, 0) / intervals.length;
+        const tapped = Math.round(60000 / avg);
+        setBpm(Math.max(40, Math.min(220, tapped)));
+      }
+      return recent;
+    });
+  };
+
+  // ── Bounce to WebM ──
+  const streamDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+
+  const startBounce = async () => {
+    if (Tone.getContext().state !== 'running') await Tone.start();
+    try {
+      const rawCtx = Tone.getContext().rawContext as AudioContext;
+      if (!rawCtx.createMediaStreamDestination) {
+        alert('MediaStream recording not supported. Use Chrome or Edge.');
+        return;
+      }
+      // Create a stream destination and connect to it via the sat node (end of chain)
+      const streamDest = rawCtx.createMediaStreamDestination();
+      streamDestRef.current = streamDest;
+      if (satNodeRef.current) {
+        (satNodeRef.current as any).output.connect(streamDest);
+      } else {
+        // Fallback: connect context destination input
+        rawCtx.destination.connect(streamDest);
+      }
+
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus' : 'audio/webm';
+      const rec = new MediaRecorder(streamDest.stream, { mimeType });
+      recordedChunksRef.current = [];
+      rec.ondataavailable = e => { if (e.data.size > 0) recordedChunksRef.current.push(e.data); };
+      rec.onstop = () => {
+        if (streamDestRef.current && satNodeRef.current) {
+          try { (satNodeRef.current as any).output.disconnect(streamDestRef.current); } catch {}
+        }
+        streamDestRef.current = null;
+        const blob = new Blob(recordedChunksRef.current, { type: mimeType });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a'); a.href = url;
+        a.download = `BVD_RIDDIM_BOUNCE_${Date.now()}.webm`;
+        document.body.appendChild(a); a.click(); document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        setIsBouncing(false); setBounceSeconds(0);
+        if (bounceTimerRef.current) clearInterval(bounceTimerRef.current);
+      };
+      rec.start(100);
+      mediaRecorderRef.current = rec;
+      setIsBouncing(true);
+      setBounceSeconds(0);
+      bounceTimerRef.current = setInterval(() => setBounceSeconds(s => s + 1), 1000);
+      if (!isPlaying) togglePlay();
+    } catch (e) {
+      console.error('Bounce error:', e);
+      alert('Bounce failed. Try in Chrome/Edge.');
+    }
+  };
+
+  const stopBounce = () => {
+    mediaRecorderRef.current?.stop();
+    if (bounceTimerRef.current) clearInterval(bounceTimerRef.current);
+  };
+
+  // ── Chop Sample ──
+  const handleChopSample = async () => {
+    const sourceTrack = tracks[selectedPadIndex];
+    if (!sourceTrack?.layers?.length) { alert('No sample on this pad.'); return; }
+    setIsChopping(true);
+    try {
+      const res = await fetch(sourceTrack.layers[0].url);
+      const ab = await res.arrayBuffer();
+      const ctx = new AudioContext();
+      const buf = await ctx.decodeAudioData(ab);
+      const step = Math.floor(buf.length / chopSegments);
+      setTracks(prev => {
+        const c = [...prev];
+        for (let i = 0; i < chopSegments && i < 16; i++) {
+          c[i] = { ...c[i], name: `${sourceTrack.layers[0].name.substring(0, 8)}_${i + 1}`, layers: [{ name: `CHOP_${i + 1}`, url: sourceTrack.layers[0].url }] };
+          const sliceBuf = ctx.createBuffer(buf.numberOfChannels, step, buf.sampleRate);
+          for (let ch = 0; ch < buf.numberOfChannels; ch++) {
+            sliceBuf.getChannelData(ch).set(buf.getChannelData(ch).subarray(i * step, (i + 1) * step));
+          }
+          const id = `pad_${i + 1}`;
+          samplersRef.current[id]?.forEach(s => s.dispose());
+          const sliceSampler = new Tone.Sampler({ urls: { C3: sliceBuf as any } }).connect(filterNodeRef.current || Tone.getDestination());
+          samplersRef.current[id] = [sliceSampler];
+          setPadSettings(ps => ({ ...ps, [id]: { ...DEFAULT_PAD_SETTING, start: Math.round(i / chopSegments * 100), end: Math.round((i + 1) / chopSegments * 100) } }));
+        }
+        return c;
+      });
+    } catch (e) { console.error('Chop error:', e); }
+    finally { setIsChopping(false); }
+  };
+
+  const handleDownloadTrimmedSample = async () => {
+    const track = tracks[selectedPadIndex];
+    if (!track?.layers?.length) return;
+    setIsDownloading(true);
+    try {
+      const res = await fetch(track.layers[0].url);
+      const ab = await res.arrayBuffer();
+      const ctx = new AudioContext();
+      const buf = await ctx.decodeAudioData(ab);
+      const padKey = track.id;
+      const { start, end } = padSettings[padKey] ?? DEFAULT_PAD_SETTING;
+      const s = Math.floor(buf.length * start / 100);
+      const e2 = Math.floor(buf.length * end / 100);
+      const trimmed = ctx.createBuffer(buf.numberOfChannels, e2 - s, buf.sampleRate);
+      for (let c = 0; c < buf.numberOfChannels; c++) trimmed.getChannelData(c).set(buf.getChannelData(c).subarray(s, e2));
+      const wav = audioBufferToWav(trimmed);
+      const url = URL.createObjectURL(wav);
+      const a = document.createElement('a'); a.href = url; a.download = `${track.layers[0].name}_trimmed.wav`;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (e) { console.error('Export error:', e); }
+    finally { setIsDownloading(false); }
+  };
+
+  // ── AI Beat Generator ──
+  const handleAIGenerate = async (presetKey?: string) => {
+    if (presetKey) {
+      const preset = AI_PRESET_PATTERNS[presetKey];
+      if (!preset) return;
+      setPatterns(prev => { const c = [...prev]; c[activePatternIndex] = preset.pattern; return c; });
+      setBpm(preset.bpm); setSwing(preset.swing);
+      setAiMessage(`Loaded "${preset.name}" — ${preset.description}`);
+      return;
+    }
+
+    const apiKey = (process.env as any).GEMINI_API_KEY;
+    if (!apiKey) {
+      setAiMessage('No Gemini API key — using preset patterns above.');
+      return;
+    }
+
+    setAiLoading(true);
+    setAiMessage('');
+    try {
+      const prompt = `You are a drum machine programmer. Generate a 16-step drum pattern as JSON.
+The user wants: "${aiPrompt || 'an interesting drum beat'}"
+Respond ONLY with valid JSON in this exact format, no markdown, no explanation:
+{
+  "bpm": 120,
+  "swing": 0,
+  "description": "brief description",
+  "pattern": [
+    [true,false,false,false,false,false,false,false,true,false,false,false,false,false,false,false],
+    [false,false,false,false,true,false,false,false,false,false,false,false,true,false,false,false],
+    [true,false,true,false,true,false,true,false,true,false,true,false,true,false,true,false],
+    [false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false],
+    [false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false],
+    [false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false],
+    [false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false],
+    [false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false]
+  ]
+}
+Each inner array is one track (8 tracks), each with 16 boolean steps.`;
+
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+      });
+      const data = await res.json();
+      const text = data?.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+      const jsonMatch = text.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) throw new Error('No JSON in response');
+      const parsed = JSON.parse(jsonMatch[0]);
+      if (parsed.pattern && Array.isArray(parsed.pattern)) {
+        const fullPattern = Array(16).fill(null).map((_, i) =>
+          i < parsed.pattern.length ? parsed.pattern[i].slice(0, 16) : Array(16).fill(false)
+        );
+        setPatterns(prev => { const c = [...prev]; c[activePatternIndex] = fullPattern; return c; });
+        if (parsed.bpm) setBpm(parsed.bpm);
+        if (parsed.swing !== undefined) setSwing(parsed.swing);
+        setAiMessage(`AI: ${parsed.description || 'Pattern generated!'}`);
+      }
+    } catch (e) {
+      console.error('AI error:', e);
+      setAiMessage('AI failed — try a preset instead.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  // ── MIDI ──
+  useEffect(() => {
+    if (!navigator.requestMIDIAccess) return;
+    let access: MIDIAccess;
+    const handleMsg = (e: MIDIMessageEvent) => {
+      if (!midiSync) return;
+      const [status, note, vel] = e.data;
+      const type = status & 0xf0;
+      if (type === 0x90 && vel > 0) {
+        if (note >= 36 && note <= 51) { const idx = note - 36; if (tracks[idx]) playPad(tracks[idx].id, idx); }
+        if (note === 60) togglePlay();
+      }
+    };
+    navigator.requestMIDIAccess().then(a => {
+      access = a;
+      const updateInputs = () => {
+        const inputs = Array.from(a.inputs.values());
+        setMidiInputs(inputs.map(i => i.name || 'Unknown'));
+        setActiveMidiPort(inputs[0]?.name || 'No Device');
+        inputs.forEach(i => { i.onmidimessage = handleMsg; });
+      };
+      updateInputs();
+      a.onstatechange = updateInputs;
+    }).catch(() => {});
+    return () => { if (access) access.inputs.forEach(i => { i.onmidimessage = null; }); };
+  }, [midiSync, tracks, playPad, togglePlay]);
+
+  // ── Save pattern to localStorage on change ──
+  useEffect(() => {
+    const id = setTimeout(() => {
+      try {
+        localStorage.setItem('BVD_AUTOSAVE', JSON.stringify({ patterns, bpm, swing, tracks: tracks.map(t => ({ id: t.id, name: t.name, color: t.color, layerNames: t.layers.map(l => l.name) })) }));
+      } catch {}
+    }, 1000);
+    return () => clearTimeout(id);
+  }, [patterns, bpm, swing, tracks]);
+
+  // ── Filtered library ──
+  const filteredSamples = useMemo(() =>
+    SAMPLE_LIBRARY.filter(s =>
+      (selectedCategory === 'All' || s.category === selectedCategory) &&
+      s.name.toLowerCase().includes(searchQuery.toLowerCase())
+    ), [selectedCategory, searchQuery]);
+
+  const categories: (CategoryType | 'All')[] = ['All', 'Drums', 'Perc', 'Trap', 'Bass', 'Synths', 'Lofi', 'FX'];
+
+  // ── Render ────────────────────────────────────────────────────────────────
+  const selectedPadKey = `pad_${selectedPadIndex + 1}`;
+  const selectedPadSettings = padSettings[selectedPadKey] ?? DEFAULT_PAD_SETTING;
+
+  const PAD_HEX = [
+    '#ef4444','#f43f5e','#ea580c','#f59e0b',
+    '#eab308','#84cc16','#22c55e','#10b981',
+    '#14b8a6','#06b6d4','#0ea5e9','#3b82f6',
+    '#6366f1','#8b5cf6','#a855f7','#d946ef',
+  ];
+
+  return (
+    <div className="min-h-screen bg-[#0c0c0e] flex flex-col items-center justify-center p-3 font-sans select-none" onDragOver={e => e.preventDefault()}>
+      <div className="w-full max-w-xl flex flex-col gap-3">
+        <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-[#141416] border border-[#2a2a2e]">
+          <div className="flex items-center gap-2">
+            <span className="text-white font-black text-lg tracking-widest uppercase">RIDDIM</span>
+            <span className="text-[#4ade80] text-[10px] font-mono tracking-widest mt-0.5">MPC</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <div className={`w-2 h-2 rounded-full ${isPlaying ? 'bg-[#4ade80] shadow-[0_0_6px_#4ade80]' : 'bg-[#333]'}`} />
+            <span className="text-[#4ade80] font-mono text-xs tracking-widest">{bpm} BPM</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button onClick={togglePlay} className={`px-3 py-1.5 rounded text-xs font-bold tracking-widest uppercase transition-all ${isPlaying ? 'bg-[#4ade80] text-black' : 'bg-[#1e1e22] text-[#4ade80] border border-[#4ade80]/40'}`}>
+              {isPlaying ? 'PAUSE' : 'PLAY'}
+            </button>
+            <button onClick={() => { setIsPlaying(false); setCurrentStep(-1); }} className="px-3 py-1.5 rounded text-xs font-bold tracking-widest uppercase bg-[#1e1e22] text-[#888] border border-[#2a2a2e] hover:text-white transition-all">
+              STOP
+            </button>
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-[#1a1a1e] border border-[#2a2a2e] p-1">
+          <div className="flex gap-0.5 mb-1">
+            {(['PROJECT','EFFECTS','AI'] as LcdTab[]).map(tab => (
+              <button key={tab} onClick={() => setLcdSubTab(tab)} className={`flex-1 py-1 text-[10px] font-mono font-bold tracking-widest uppercase rounded transition-all ${lcdSubTab === tab ? 'bg-[#3d5c3d] text-[#a0ffb0]' : 'text-[#4a6e4a] hover:text-[#7db87d]'}`}>{tab}</button>
+            ))}
+          </div>
+          <div className="relative rounded-lg overflow-hidden p-3" style={{minHeight:140,background:'linear-gradient(180deg,#2a3d2a 0%,#1e3020 100%)',boxShadow:'inset 0 0 30px rgba(0,0,0,0.5)'}}>
+            <div className="absolute inset-0 pointer-events-none z-10" style={{backgroundImage:'repeating-linear-gradient(0deg,transparent,transparent 2px,rgba(0,0,0,0.15) 2px,rgba(0,0,0,0.15) 4px)'}} />
+            {lcdSubTab === 'PROJECT' && (
+              <div className="relative z-20 flex gap-4">
+                <div className="flex items-end gap-0.5 h-20 flex-1">
+                  {analyserData.slice(0,24).map((val,i) => (
+                    <div key={i} className="flex-1 rounded-sm transition-all duration-75" style={{height:`${Math.max(4,(val/255)*80)}px`,background:val>180?'#ff4444':val>120?'#ffaa00':'#4ade80'}} />
+                  ))}
+                </div>
+                <div className="flex flex-col gap-2 min-w-[90px]">
+                  <div className="font-mono text-[10px]"><div className="text-[#7db87d] text-[9px] mb-0.5">BPM</div><div className="text-[#4ade80] text-lg font-black leading-none">{bpm}</div></div>
+                  <div className="font-mono text-[10px]"><div className="text-[#7db87d] text-[9px] mb-0.5">VOL</div><div className="flex gap-0.5">{Array.from({length:8}).map((_,idx)=>{const n=Math.max(0,Math.min(1,(volume+40)/40));return <div key={idx} className="w-1.5 h-3 rounded-sm" style={{background:idx<Math.round(n*8)?'#4ade80':'#1a2e1a'}} />;})}</div></div>
+                  <div className="font-mono text-[10px]"><div className="text-[#7db87d] text-[9px] mb-0.5">PAT</div><div className="text-[#4ade80] font-black">{activePatternIndex+1}/8</div></div>
+                  <div className="font-mono text-[10px]"><div className="text-[#7db87d] text-[9px] mb-0.5">STEP</div><div className="text-[#4ade80] font-black">{isPlaying&&currentStep>=0?currentStep+1:'--'}/16</div></div>
+                </div>
+              </div>
+            )}
+            {lcdSubTab === 'EFFECTS' && (
+              <div className="relative z-20">
+                <div className="text-[#7db87d] font-mono text-[9px] tracking-widest mb-2 uppercase">Effects - {tracks[selectedPadIndex]?.name ?? 'NO TRACK'}</div>
+                <div className="grid grid-cols-2 gap-2">
+                  {[{label:'REVERB',value:effectsValues.reverb/100},{label:'DELAY',value:effectsValues.delayWet/100},{label:'FILTER',value:Math.min(1,effectsValues.filterFreq/20000)},{label:'SATURATION',value:effectsValues.satDrive/100}].map(({label,value})=>{
+                    const pct=Math.round(Math.max(0,Math.min(1,value))*100);
+                    return (<div key={label} className="flex flex-col gap-1"><div className="text-[#7db87d] text-[9px] font-mono tracking-widest">{label}</div><div className="h-1.5 bg-[#1a2e1a] rounded-full overflow-hidden"><div className="h-full bg-[#4ade80] rounded-full" style={{width:`${pct}%`}} /></div><div className="text-[#4ade80] text-[9px] font-mono">{pct}%</div></div>);
+                  })}
+                </div>
+              </div>
+            )}
+            {lcdSubTab === 'AI' && (
+              <div className="relative z-20 flex flex-col gap-2">
+                <div className="text-[#7db87d] font-mono text-[9px] tracking-widest">AI SAMPLE GENERATOR</div>
+                <input type="text" value={aiPrompt} onChange={e=>setAiPrompt(e.target.value)} placeholder="describe sound..." className="w-full bg-[#1a2e1a] border border-[#3d5c3d] rounded px-2 py-1 text-[#4ade80] font-mono text-xs placeholder-[#3d5c3d] focus:outline-none focus:border-[#4ade80]" />
+                <div className="flex gap-2">
+                  <select value={selectedPadIndex} onChange={e=>setSelectedPadIndex(Number(e.target.value))} className="flex-1 bg-[#1a2e1a] border border-[#3d5c3d] rounded px-2 py-1 text-[#4ade80] font-mono text-xs focus:outline-none">
+                    {Array.from({length:16}).map((_,i)=>(<option key={i} value={i}>PAD {i+1} - {tracks[i]?.name??'empty'}</option>))}
+                  </select>
+                  <button onClick={()=>handleAIGenerate()} disabled={aiLoading||!aiPrompt.trim()} className="px-3 py-1 rounded bg-[#4ade80] text-black font-mono text-xs font-bold disabled:opacity-40 disabled:cursor-not-allowed">{aiLoading?'...':'GEN'}</button>
+                </div>
+                {aiMessage && <div className="text-[#4ade80] font-mono text-[9px]">{aiMessage}</div>}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-4 gap-2">
+          {Array.from({length:16}).map((_,i)=>{
+            const track=tracks[i];const isActive=activePadIndices.has(i);const isMuted=track?.muted??false;const isSelected=selectedPadIndex===i;const hasStep=isPlaying&&currentStep===i%16;const color=PAD_HEX[i];
+            return (
+              <div key={i} className="relative aspect-square rounded-xl cursor-pointer flex flex-col items-center justify-center overflow-hidden transition-all duration-75"
+                style={{background:isActive?`radial-gradient(circle at center,${color}cc,${color}66)`:isMuted?'#1a1a1e':hasStep?`${color}33`:'#1e1e24',border:isSelected?`2px solid ${color}`:isActive?`2px solid ${color}cc`:'1px solid #2a2a32',boxShadow:isActive?`0 0 20px ${color}66`:isSelected?`0 0 8px ${color}44`:'none'}}
+                onClick={()=>{setSelectedPadIndex(i);if(track)playPad(track.id,i);}}
+                onDragOver={e=>e.preventDefault()}
+                onDrop={e=>{e.preventDefault();const f=e.dataTransfer.files[0];if(f)handleLocalSampleUpload(f,i);}}>
+                {hasStep&&<div className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full" style={{background:color,boxShadow:`0 0 4px ${color}`}} />}
+                {isMuted&&<div className="absolute top-1.5 left-1.5 w-1.5 h-1.5 rounded-full bg-[#ff4444]" />}
+                <div className="text-[9px] font-mono font-bold absolute top-1.5 left-2 opacity-40" style={{color}}>{i+1}</div>
+                {track?.name?<div className="text-[9px] font-mono text-center px-1 leading-tight font-semibold mt-3" style={{color:isMuted?'#444':isActive?'#fff':color}}>{track.name.length>8?track.name.slice(0,8)+'...':track.name}</div>:<div className="text-[#2a2a32] text-[9px] font-mono">-</div>}
+                {isSelected&&<button className="absolute bottom-1 right-1 text-[7px] font-mono px-1 py-0.5 rounded bg-black/50 text-[#888] hover:text-white border border-[#333] z-10" onClick={e=>{e.stopPropagation();setShowSequencer(true);}}>SEQ</button>}
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-3 px-2 py-2 rounded-lg bg-[#141416] border border-[#2a2a2e]">
+          <div className="flex items-center gap-2 flex-1">
+            <span className="text-[#555] font-mono text-[9px] uppercase tracking-widest w-6">BPM</span>
+            <input type="range" min={60} max={200} step={1} value={bpm} onChange={e=>setBpm(Number(e.target.value))} className="flex-1 h-1 accent-[#4ade80] cursor-pointer" />
+            <span className="text-[#4ade80] font-mono text-xs w-8 text-right">{bpm}</span>
+          </div>
+          <div className="w-px h-4 bg-[#2a2a2e]" />
+          <div className="flex items-center gap-2 flex-1">
+            <span className="text-[#555] font-mono text-[9px] uppercase tracking-widest w-6">VOL</span>
+            <input type="range" min={-40} max={0} step={1} value={volume} onChange={e=>setVolume(Number(e.target.value))} className="flex-1 h-1 accent-[#4ade80] cursor-pointer" />
+            <span className="text-[#4ade80] font-mono text-xs w-10 text-right">{volume}dB</span>
+          </div>
+          <div className="w-px h-4 bg-[#2a2a2e]" />
+          <div className="flex items-center gap-1">
+            {Array.from({length:8}).map((_,i)=>(
+              <button key={i} onClick={()=>setActivePatternIndex(i)} className="w-5 h-5 rounded text-[8px] font-mono font-bold transition-all" style={{background:activePatternIndex===i?'#4ade80':'#1e1e22',color:activePatternIndex===i?'#000':'#444',border:`1px solid ${activePatternIndex===i?'#4ade80':'#2a2a2e'}`}}>{i+1}</button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {showSequencer && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-end justify-center p-4">
+          <div className="w-full max-w-xl bg-[#141416] rounded-2xl border border-[#2a2a2e] p-4 shadow-2xl">
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-2">
+                <span className="text-white font-bold text-sm tracking-widest">SEQUENCER</span>
+                <span className="text-[#4ade80] font-mono text-xs">PAD {selectedPadIndex+1} - {tracks[selectedPadIndex]?.name??'empty'}</span>
+              </div>
+              <button onClick={()=>setShowSequencer(false)} className="text-[#555] hover:text-white font-mono text-xs">X CLOSE</button>
+            </div>
+            <div className="grid gap-1" style={{gridTemplateColumns:'repeat(16, 1fr)'}}>
+              {Array.from({length:16}).map((_,step)=>{
+                const isOn=patterns[activePatternIndex]?.[selectedPadIndex]?.[step]??false;const isCurrent=isPlaying&&currentStep===step;const color=PAD_HEX[selectedPadIndex];
+                return (<button key={step} onClick={()=>toggleStep(selectedPadIndex,step)} className="aspect-square rounded transition-all" style={{background:isCurrent?'#4ade80':isOn?`${color}cc`:'#1e1e22',border:isCurrent?'1px solid #4ade80':isOn?`1px solid ${color}`:'1px solid #2a2a2e'}} />);
+              })}
+            </div>
+            <div className="mt-3 flex justify-between items-center">
+              <span className="text-[#555] font-mono text-[9px]">CLICK TO TOGGLE STEPS</span>
+              <span className="text-[#4ade80] font-mono text-[9px]">{patterns[activePatternIndex]?.[selectedPadIndex]?.filter(Boolean).length??0} / 16 ACTIVE</span>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─── Sub-components ───────────────────────────────────────────────────────────
+
+function LcdCard({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="bg-black/10 p-2 rounded border border-black/10 space-y-1">
+      <div className="text-[7px] font-black opacity-50 uppercase tracking-wider">{label}</div>
+      {children}
+    </div>
+  );
+}
+
+function LcdBar({ pct }: { pct: number }) {
+  return (
+    <div className="h-1 bg-black/25 rounded-full overflow-hidden mt-1">
+      <div className="h-full bg-black/65 rounded-full transition-all" style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
+    </div>
+  );
+}
+
+function LcdSlider({ label, min, max, step, value, onChange, display }: { label: string; min: number; max: number; step: number; value: number; onChange: (v: number) => void; display: string }) {
+  return (
+    <div className="space-y-0.5">
+      <div className="flex justify-between text-[7px] font-black font-mono leading-none">
+        <span>{label}</span>
+        <span className="opacity-70">{display}</span>
+      </div>
+      <input type="range" min={min} max={max} step={step} value={value}
+        onChange={e => onChange(Number(e.target.value))}
+        className="w-full h-1 bg-black/20 rounded-full accent-black cursor-pointer" />
+    </div>
+  );
+}
+
+function EffectCard({ label, enabled, onToggle, children }: { label: string; enabled: boolean; onToggle: () => void; children: React.ReactNode }) {
+  return (
+    <div className="bg-black/5 p-1.5 rounded border border-black/8 flex flex-col gap-1">
+      <div className="flex justify-between items-center bg-black/10 px-1.5 py-0.5 rounded">
+        <span className="text-[7px] font-black uppercase tracking-wide">{label}</span>
+        <button onClick={onToggle} className={`text-[6px] font-black px-1 py-0.5 rounded border transition-all ${enabled ? 'bg-black text-amber-500 border-black' : 'bg-black/10 text-black/40 border-black/10'}`}>
+          {enabled ? 'ON' : 'BY'}
+        </button>
+      </div>
+      <div className="space-y-0.5">{children}</div>
+    </div>
+  );
+}
+
+function ProFader({ label, min, max, value, onChange }: { label: string; min: number; max: number; value: number; onChange: (v: number) => void }) {
+  const pct = ((value - min) / (max - min)) * 100;
+  return (
+    <div className="flex flex-col gap-2 w-full group">
+      <div className="flex justify-between items-center px-1">
+        <span className="text-[8px] font-black font-mono text-zinc-500 uppercase tracking-widest">{label}</span>
+        <span className="text-[9px] font-mono text-amber-500 font-black">{value}</span>
+      </div>
+      <div className="relative h-5 flex items-center">
+        <div className="absolute inset-0 bg-[#111113] rounded-full shadow-[inset_0_2px_4px_rgba(0,0,0,0.9)] border border-white/5" />
+        <div className="absolute left-0 h-1 bg-amber-500 rounded-full mx-2 shadow-[0_0_8px_rgba(245,158,11,0.4)] pointer-events-none" style={{ width: `calc(${pct}% - 16px)` }} />
+        <input type="range" min={min} max={max} value={value} onChange={e => onChange(Number(e.target.value))}
+          className="absolute inset-0 w-full opacity-0 cursor-pointer z-20" />
+        <motion.div animate={{ left: `calc(${pct}% - 12px)` }} transition={{ type: 'spring', damping: 20, stiffness: 300, mass: 0.4 }}
+          className="absolute w-7 h-3.5 bg-gradient-to-b from-[#666] to-[#222] rounded border border-[#111] shadow-[0_3px_6px_rgba(0,0,0,0.7),inset_0_1px_1px_rgba(255,255,255,0.15)] flex items-center justify-center pointer-events-none z-10">
+          <div className="w-full h-px bg-amber-500/80 shadow-[0_0_3px_rgba(245,158,11,0.6)]" />
+        </motion.div>
+      </div>
+    </div>
+  );
+}
+
+function AkaiBtn({ label, active, onClick, color = 'bg-[#333338]' }: { label: string; active?: boolean; onClick?: () => void; color?: string }) {
+  return (
+    <button onClick={onClick}
+      className={`relative h-11 rounded-lg transition-all active:scale-95 group overflow-hidden border-2 hover:brightness-110
+        ${active ? 'bg-amber-600 border-amber-500 shadow-[0_0_16px_rgba(245,158,11,0.25),inset_0_1px_2px_rgba(255,255,255,0.2)]' : `${color} border-black/50 shadow-[0_3px_8px_rgba(0,0,0,0.5),inset_0_1px_1px_rgba(255,255,255,0.04)]`}`}>
+      <div className={`flex items-center justify-center h-full px-1 ${active ? 'text-white' : 'text-zinc-400'}`}>
+        <span className="text-[8px] font-black tracking-widest text-center uppercase leading-none">{label}</span>
+      </div>
+      <div className={`absolute top-1 right-1 w-1 h-1 rounded-full border border-black/25 ${active ? 'bg-white shadow-[0_0_5px_white]' : 'bg-zinc-700'}`} />
+    </button>
+  );
+}
+
+function AkaiKnob({ label, value = 0, onChange }: { label: string; value?: number; onChange?: (v: number) => void }) {
+  const [rotation, setRotation] = useState(value - 75);
+  useEffect(() => { setRotation(value - 75); }, [value]);
+
+  return (
+    <div className="flex flex-col items-center gap-1.5 group cursor-ns-resize select-none">
+      <div
+        onMouseDown={e => {
+          const startY = e.clientY;
+          const startRot = rotation;
+          const move = (ev: MouseEvent) => {
+            const newRot = Math.max(-150, Math.min(150, startRot + (startY - ev.clientY) * 2));
+            setRotation(newRot);
+            onChange?.(newRot + 150);
+          };
+          const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+          window.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
+        }}
+        className="w-14 h-14 rounded-full bg-gradient-to-br from-[#555] via-[#2A2A2E] to-[#0A0A0E] border-[4px] border-[#111] shadow-[0_10px_20px_rgba(0,0,0,0.7),inset_0_2px_5px_rgba(255,255,255,0.12)] relative flex items-center justify-center hover:shadow-[0_0_16px_rgba(245,158,11,0.15)] transition-all active:scale-95">
+        <div className="absolute inset-2 rounded-full bg-[#323236] shadow-[0_3px_6px_rgba(0,0,0,0.5)] flex items-center justify-center">
+          <div className="w-1 h-3.5 bg-amber-500 rounded-full absolute top-1 left-1/2 -translate-x-1/2 shadow-[0_0_6px_rgba(245,158,11,0.8)]"
+            style={{ transform: `translateX(-50%) rotate(${rotation}deg)`, transformOrigin: '50% calc(100% + 0.25rem)' }} />
+        </div>
+      </div>
+      <span className="text-[7px] font-black font-mono text-zinc-500 tracking-[0.2em] group-hover:text-amber-500 transition-colors uppercase">{label}</span>
+    </div>
+  );
+}
+
+function TransportBtn({ icon, label, active, onClick, color = 'bg-[#2E2E32]' }: { icon: React.ReactNode; label: string; active?: boolean; onClick?: () => void; color?: string }) {
+  return (
+    <button onClick={onClick}
+      className={`flex flex-col items-center justify-center gap-1 w-16 h-12 rounded-xl transition-all active:scale-95 hover:brightness-110 shadow-md
+        ${active ? (color === 'bg-[#2E2E32]' ? 'bg-amber-600 shadow-[0_0_12px_rgba(245,158,11,0.3)]' : color) : 'bg-[#222226] border border-white/5'}`}>
+      <div className={active ? 'text-white' : 'text-zinc-500'}>{icon}</div>
+      <span className={`text-[6px] font-black tracking-widest uppercase ${active ? 'text-white' : 'text-zinc-600'}`}>{label}</span>
+    </button>
+  );
+}

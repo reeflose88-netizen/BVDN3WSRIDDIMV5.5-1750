@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+		<link rel="icon" href="/favicon.ico" />
+		<title>BVD RIDDIM V5 — Beat Drum Machine</title>
+		<meta name="description" content="BVD RIDDIM V5 — Professional browser-based drum machine with sampler, sequencer, AI beat generation, sample chopper, and more." />
+		<meta name="keywords" content="drum machine, beat maker, sampler, sequencer, riddim, BVD, music production" />
+		<meta name="theme-color" content="#0a0a0d" />
+		<!-- Open Graph -->
+		<meta property="og:title" content="BVD RIDDIM V5" />
+		<meta property="og:description" content="Professional browser drum machine — pads, sequencer, AI beats, sample chop, effects chain." />
+		<meta property="og:type" content="website" />
+		<meta property="og:image" content="/og-image.png" />
+		<!-- Twitter -->
+		<meta name="twitter:card" content="summary_large_image" />
+		<meta name="twitter:title" content="BVD RIDDIM V5" />
+		<meta name="twitter:description" content="Professional browser drum machine — pads, sequencer, AI beats, sample chop, effects chain." />
+		<!-- PWA-ready -->
+		<meta name="mobile-web-app-capable" content="yes" />
+		<meta name="apple-mobile-web-app-capable" content="yes" />
+		<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+		<meta name="apple-mobile-web-app-title" content="RIDDIM V5" />
+		<!-- Perf -->
+		<link rel="preconnect" href="https://fonts.googleapis.com" />
+		<style>
+			html, body { margin: 0; padding: 0; background: #0a0a0d; color: #fff; overflow-x: hidden; }
+			* { box-sizing: border-box; }
+			/* Custom scrollbar */
+			::-webkit-scrollbar { width: 4px; height: 4px; }
+			::-webkit-scrollbar-track { background: transparent; }
+			::-webkit-scrollbar-thumb { background: #2a2a3a; border-radius: 2px; }
+			::-webkit-scrollbar-thumb:hover { background: #3a3a5a; }
+			/* Range input base reset */
+			input[type=range] { -webkit-appearance: none; appearance: none; background: transparent; }
+			input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; }
+		</style>
+	</head>
+	<body>
+		<div id="root"></div>
+		<script type="module" src="/src/web/main.tsx"></script>
+	</body>
+</html>
